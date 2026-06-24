@@ -273,10 +273,12 @@ class TikTokTab(QWidget):
         lbl_workers = QLabel("Workers:")
         lbl_workers.setFixedWidth(60)
         self.spin_img_workers = QSpinBox()
-        self.spin_img_workers.setRange(1, 50)
-        self.spin_img_workers.setValue(15)
+        self.spin_img_workers.setRange(1, 8)
+        self.spin_img_workers.setValue(4)
         self.spin_img_workers.setFixedWidth(55)
-        self.spin_img_workers.setToolTip("Số luồng tải song song (càng cao càng nhanh, tối đa 50)")
+        self.spin_img_workers.setToolTip(
+            "Số luồng tải song song. Nên để 2–4 để tránh bị giới hạn request."
+        )
         self.btn_img_download = QPushButton("⬇ Tải ảnh")
         self.btn_img_download.setProperty("class", "success")
         self.btn_img_download.setFixedWidth(100)
@@ -473,7 +475,7 @@ class TikTokTab(QWidget):
         self.spin_port.setValue(int(s.value("port", 8765)))
 
         self.spin_img_count.setValue(int(s.value("img_count", 100)))
-        self.spin_img_workers.setValue(int(s.value("img_workers", 15)))
+        self.spin_img_workers.setValue(min(8, int(s.value("img_workers", 4))))
         self.edit_proxy.setPlainText(s.value("img_proxy", ""))
         # Tự động tải
         auto_enabled = s.value("auto_dl_enabled", "false") == "true"

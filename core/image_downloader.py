@@ -6,15 +6,32 @@ from __future__ import annotations
 
 import hashlib
 import os
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.utils import parsedate_to_datetime
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
 _URL     = "https://thispersondoesnotexist.com/"
-_UA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-_WORKERS = 15
+_WORKERS = 4
+_MAX_WORKERS = 8
+_REQUEST_DELAY = (1.2, 3.5)
+_BLOCK_BACKOFF = (60, 180)
+_UA_POOL = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:126.0) "
+    "Gecko/20100101 Firefox/126.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+    "Version/17.4 Safari/605.1.15",
+]
 
 try:
     import requests as _requests
@@ -118,7 +135,7 @@ class ImageDownloadWorker(QThread):
         super().__init__()
         self.folder      = folder
         self.count       = count
-        self.max_workers = max(1, min(50, max_workers))
+        self.max_workers = max(1, min(_MAX_WORKERS, max_workers))
         self.filter_age  = filter_age
         self.min_age     = min_age
         self.max_age     = max_age
@@ -132,6 +149,8 @@ class ImageDownloadWorker(QThread):
         self._stop        = False
         self._seen_hashes: set[str] = set()
         self._hash_lock   = threading.Lock()
+        self._pause_lock   = threading.Lock()
+        self._blocked_until = 0.0
         self._local       = threading.local()   # per-thread session cache
 
     def stop(self) -> None:
@@ -146,15 +165,65 @@ class ImageDownloadWorker(QThread):
         if key not in self._local.sessions:
             sess = _requests.Session()
             sess.headers.update({
-                "User-Agent":    _UA,
-                "Cache-Control": "no-cache",
-                "Pragma":        "no-cache",
+                "User-Agent":      random.choice(_UA_POOL),
+                "Accept":          "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
+                "Cache-Control":   "no-cache",
+                "Pragma":          "no-cache",
+                "Referer":         _URL,
             })
             if proxy_url:
                 sess.proxies = {"http": proxy_url, "https": proxy_url}
             sess.verify = False
             self._local.sessions[key] = sess
         return self._local.sessions[key]
+
+    def _sleep_responsive(self, seconds: float) -> None:
+        """Sleep in small chunks so Stop reacts quickly."""
+        end_at = time.monotonic() + max(0.0, seconds)
+        while not self._stop:
+            left = end_at - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(0.5, left))
+
+    def _respect_global_pause(self) -> None:
+        while not self._stop:
+            with self._pause_lock:
+                wait = self._blocked_until - time.monotonic()
+            if wait <= 0:
+                return
+            self._sleep_responsive(wait)
+
+    @staticmethod
+    def _retry_after_seconds(value: str) -> float | None:
+        value = (value or "").strip()
+        if not value:
+            return None
+        if value.isdigit():
+            return float(value)
+        try:
+            target = parsedate_to_datetime(value)
+            return max(0.0, target.timestamp() - time.time())
+        except Exception:
+            return None
+
+    def _pause_after_block(self, resp=None) -> None:
+        retry_after = None
+        if resp is not None:
+            retry_after = self._retry_after_seconds(
+                resp.headers.get("Retry-After", "")
+            )
+        seconds = retry_after or random.uniform(*_BLOCK_BACKOFF)
+        seconds = max(15.0, min(600.0, seconds))
+        with self._pause_lock:
+            until = time.monotonic() + seconds
+            if until > self._blocked_until:
+                self._blocked_until = until
+        self.log_signal.emit(
+            f"⏳ thispersondoesnotexist đang giới hạn request "
+            f"({getattr(resp, 'status_code', 'blocked')}) — nghỉ {int(seconds)}s"
+        )
 
     # ── Age filter ────────────────────────────────────────────────────
 
@@ -175,6 +244,8 @@ class ImageDownloadWorker(QThread):
         for attempt in range(15):
             if self._stop:
                 return False, "cancelled"
+            self._respect_global_pause()
+            self._sleep_responsive(random.uniform(*_REQUEST_DELAY))
 
             proxy_url = self._rotator.get() if self._rotator else None
 
@@ -182,16 +253,22 @@ class ImageDownloadWorker(QThread):
                 url  = f"{_URL}?t={time.time()}"
                 sess = self._get_session(proxy_url)
                 resp = sess.get(url, timeout=8, allow_redirects=True)
+                if resp.status_code in (403, 429):
+                    self._pause_after_block(resp)
+                    continue
+                if resp.status_code >= 500:
+                    self._sleep_responsive(min(20.0, 2.0 + attempt * 1.5))
+                    continue
                 ct   = resp.headers.get("Content-Type", "")
                 data = resp.content
                 if resp.status_code != 200 or "image" not in ct or len(data) < 5_000:
-                    time.sleep(0.3)
+                    self._sleep_responsive(1.0 + attempt * 0.3)
                     continue
             except Exception:
                 # Kết nối lỗi → blacklist proxy này, thử proxy khác
                 if proxy_url and self._rotator:
                     self._rotator.mark_dead(proxy_url)
-                time.sleep(0.5)
+                self._sleep_responsive(1.0 + attempt * 0.5)
                 continue
 
             # MD5 dedup
@@ -216,6 +293,7 @@ class ImageDownloadWorker(QThread):
 
     def _download_one_urllib(self, idx: int) -> tuple[bool, str]:
         import ssl
+        import urllib.error
         import urllib.request
 
         def _ssl_ctx():
@@ -227,21 +305,32 @@ class ImageDownloadWorker(QThread):
         for attempt in range(10):
             if self._stop:
                 return False, "cancelled"
+            self._respect_global_pause()
+            self._sleep_responsive(random.uniform(*_REQUEST_DELAY))
             try:
                 url = f"{_URL}?t={time.time()}"
                 req = urllib.request.Request(url, headers={
-                    "User-Agent":    _UA,
-                    "Cache-Control": "no-cache",
-                    "Pragma":        "no-cache",
+                    "User-Agent":      random.choice(_UA_POOL),
+                    "Accept":          "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
+                    "Cache-Control":   "no-cache",
+                    "Pragma":          "no-cache",
+                    "Referer":         _URL,
                 })
                 with urllib.request.urlopen(req, timeout=8, context=_ssl_ctx()) as r:
                     ct   = r.headers.get("Content-Type", "")
                     data = r.read()
                 if "image" not in ct or len(data) < 5_000:
-                    time.sleep(0.3)
+                    self._sleep_responsive(1.0 + attempt * 0.3)
                     continue
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 429):
+                    self._pause_after_block(e)
+                else:
+                    self._sleep_responsive(1.0 + attempt * 0.5)
+                continue
             except Exception:
-                time.sleep(0.5)
+                self._sleep_responsive(1.0 + attempt * 0.5)
                 continue
 
             md5 = hashlib.md5(data).hexdigest()
@@ -284,7 +373,7 @@ class ImageDownloadWorker(QThread):
         backend = "requests" if _HAS_REQUESTS else "urllib"
         self.log_signal.emit(
             f"⬇ Bắt đầu tải {self.count} ảnh | {self.max_workers} workers"
-            f" | {backend}{proxy_info}"
+            f" | {backend}{proxy_info} | delay {_REQUEST_DELAY[0]}–{_REQUEST_DELAY[1]}s"
         )
         done = errors = 0
 
