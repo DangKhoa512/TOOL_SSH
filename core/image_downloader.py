@@ -14,7 +14,8 @@ from email.utils import parsedate_to_datetime
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-_URL     = "https://thispersondoesnotexist.com/"
+_BASE_URL = "https://thispersondoesnotexist.com/"
+_IMAGE_URL = f"{_BASE_URL}random-person.jpeg"
 _WORKERS = 4
 _MAX_WORKERS = 8
 _REQUEST_DELAY = (1.2, 3.5)
@@ -170,7 +171,7 @@ class ImageDownloadWorker(QThread):
                 "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
                 "Cache-Control":   "no-cache",
                 "Pragma":          "no-cache",
-                "Referer":         _URL,
+                "Referer":         _BASE_URL,
             })
             if proxy_url:
                 sess.proxies = {"http": proxy_url, "https": proxy_url}
@@ -250,7 +251,7 @@ class ImageDownloadWorker(QThread):
             proxy_url = self._rotator.get() if self._rotator else None
 
             try:
-                url  = f"{_URL}?t={time.time()}"
+                url  = f"{_IMAGE_URL}?t={time.time()}"
                 sess = self._get_session(proxy_url)
                 resp = sess.get(url, timeout=8, allow_redirects=True)
                 if resp.status_code in (403, 429):
@@ -308,14 +309,14 @@ class ImageDownloadWorker(QThread):
             self._respect_global_pause()
             self._sleep_responsive(random.uniform(*_REQUEST_DELAY))
             try:
-                url = f"{_URL}?t={time.time()}"
+                url = f"{_IMAGE_URL}?t={time.time()}"
                 req = urllib.request.Request(url, headers={
                     "User-Agent":      random.choice(_UA_POOL),
                     "Accept":          "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
                     "Cache-Control":   "no-cache",
                     "Pragma":          "no-cache",
-                    "Referer":         _URL,
+                    "Referer":         _BASE_URL,
                 })
                 with urllib.request.urlopen(req, timeout=8, context=_ssl_ctx()) as r:
                     ct   = r.headers.get("Content-Type", "")
