@@ -17,7 +17,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 _BASE_URL = "https://thispersondoesnotexist.com/"
 _IMAGE_URL = f"{_BASE_URL}random-person.jpeg"
 _WORKERS = 4
-_MAX_WORKERS = 8
+_MAX_WORKERS = 15
 _REQUEST_DELAY = (1.2, 3.5)
 _BLOCK_BACKOFF = (60, 180)
 _UA_POOL = [
