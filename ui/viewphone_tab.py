@@ -4,6 +4,7 @@ Layout: 10 màn hình / trang (2 hàng × 5 cột), phân trang, sync input
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -107,11 +108,19 @@ _BASE_CARD_H = 320
 
 # Quality presets: VNC FPS and noVNC quality/compression (0-9)
 _QUALITY_PRESETS = {
-    "Độ trễ thấp": dict(fps_vnc=30, novnc_q=7, novnc_c=0),
+    "Độ trễ thấp": dict(fps_vnc=30, novnc_q=4, novnc_c=0),
     "Tiết kiệm":   dict(fps_vnc=6,  novnc_q=2, novnc_c=8),
     "Bình thường": dict(fps_vnc=15, novnc_q=5, novnc_c=3),
-    "Mượt":        dict(fps_vnc=24, novnc_q=9, novnc_c=1),
+    "Mượt":        dict(fps_vnc=30, novnc_q=8, novnc_c=0),
 }
+
+_GRID_HTTP_MAX_QUALITY = 2
+_FULLSCREEN_HTTP_MAX_QUALITY = 3
+_MAX_ACTIVE_PAGE_STREAMS = 12
+_FULLSCREEN_MAX_SCREEN_H = 760
+_HTTP_CONNECT_PARALLEL = 6
+_HTTP_CONNECT_TIMEOUT_MS = 10000
+_HTTP_CONNECT_RETRIES = 1
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -243,6 +252,13 @@ class ScreenCard(QFrame):
         self._http_quality = 7
         self._http_compression = 0
         self._stream_active: Optional[bool] = None
+        self._framebuffer_ratio: Optional[float] = None
+        self._wheel_delta = 0
+        self._wheel_timer = QTimer(self)
+        self._wheel_timer.setSingleShot(True)
+        self._wheel_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._wheel_timer.setInterval(8)
+        self._wheel_timer.timeout.connect(self._flush_http_wheel)
         lay.addWidget(self._stack, 1)
 
         # lbl_ip dùng nội bộ (tooltip), không thêm vào layout
@@ -428,10 +444,15 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
                         self.wheel_callback = None
                         self.setMouseTracking(True)
                         self.installEventFilter(self)
-                        from PyQt6.QtWidgets import QApplication
-                        app = QApplication.instance()
-                        if app:
-                            app.installEventFilter(self)
+
+                    def _watch_widget(self, widget) -> None:
+                        if not isinstance(widget, QWidget):
+                            return
+                        widget.installEventFilter(self)
+                        widget.setMouseTracking(True)
+                        widget.setCursor(
+                            QCursor(Qt.CursorShape.ArrowCursor)
+                        )
 
                     def _is_own_widget(self, widget) -> bool:
                         while widget is not None:
@@ -456,15 +477,21 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
                         QApplication.restoreOverrideCursor()
                         self._cursor_override_active = False
 
-                    def _restore_cursor(self) -> None:
+                    def _restore_cursor(self, deep: bool = False) -> None:
                         arrow = QCursor(Qt.CursorShape.ArrowCursor)
                         self.setCursor(arrow)
-                        for child in self.findChildren(QWidget):
-                            child.setCursor(arrow)
+                        if deep:
+                            for child in self.findChildren(
+                                QWidget,
+                                options=Qt.FindChildOption.FindDirectChildrenOnly,
+                            ):
+                                self._watch_widget(child)
 
                     def showEvent(self, event) -> None:
                         super().showEvent(event)
-                        QTimer.singleShot(0, self._restore_cursor)
+                        QTimer.singleShot(
+                            0, lambda: self._restore_cursor(deep=True)
+                        )
 
                     def enterEvent(self, event) -> None:
                         super().enterEvent(event)
@@ -472,7 +499,6 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
 
                     def mouseMoveEvent(self, event) -> None:
                         super().mouseMoveEvent(event)
-                        self._restore_cursor()
 
                     def wheelEvent(self, event) -> None:
                         if self.wheel_callback:
@@ -487,11 +513,17 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
 
                     def childEvent(self, event) -> None:
                         super().childEvent(event)
-                        QTimer.singleShot(0, self._restore_cursor)
+                        if event.type() == QEvent.Type.ChildAdded:
+                            self._watch_widget(event.child())
+                        QTimer.singleShot(
+                            0, lambda: self._restore_cursor(deep=True)
+                        )
 
                     def eventFilter(self, watched, event) -> bool:
                         event_type = event.type()
-                        if event_type == QEvent.Type.MouseButtonPress:
+                        if event_type == QEvent.Type.ChildAdded:
+                            self._watch_widget(event.child())
+                        elif event_type == QEvent.Type.MouseButtonPress:
                             if isinstance(watched, QWidget) and self._is_own_widget(watched):
                                 self._begin_cursor_override()
                                 self._restore_cursor()
@@ -529,7 +561,9 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
                             QEvent.Type.HoverMove,
                         ):
                             if isinstance(watched, QWidget) and self._is_own_widget(watched):
-                                self._restore_cursor()
+                                watched.setCursor(
+                                    QCursor(Qt.CursorShape.ArrowCursor)
+                                )
                         return super().eventFilter(watched, event)
 
                     def closeEvent(self, event) -> None:
@@ -583,6 +617,7 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
                 return
         if self._webview_url != url:
             from PyQt6.QtCore import QUrl
+            self._framebuffer_ratio = None
             self._webview_url = url
             self._webview.load(QUrl(url))
         elif self._webview_loading:
@@ -674,50 +709,107 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
             ||document.querySelector('#noVNC_screen canvas')
             ||document.querySelector('canvas');
         if(canvas){
+            window.__toolSshCanvas=function(){
+                var cached=window.__toolSshCachedCanvas;
+                if(cached && cached.isConnected) return cached;
+                cached=document.getElementById('noVNC_canvas')
+                    ||document.querySelector('#noVNC_screen canvas')
+                    ||document.querySelector('canvas');
+                window.__toolSshCachedCanvas=cached;
+                return cached;
+            };
+            window.__toolSshSendMouse=function(button,down,x,y){
+                var canvas=window.__toolSshCanvas();
+                if(!canvas) return false;
+                var r=canvas.getBoundingClientRect();
+                var px=x==null ? Math.max(0,r.width/2) : x;
+                var py=y==null ? Math.max(0,r.height/2) : y;
+                var mask={0:1,1:2,2:4}[button]||0;
+                if(window.rfb
+                   && window.rfb._rfbConnectionState==='connected'
+                   && typeof window.rfb._sendMouse==='function'){
+                    window.rfb._sendMouse(px,py,down ? mask : 0);
+                    return true;
+                }
+                canvas.focus({preventScroll:true});
+                canvas.dispatchEvent(new MouseEvent(
+                    down ? 'mousedown' : 'mouseup',
+                    {
+                        bubbles:true,
+                        cancelable:true,
+                        composed:true,
+                        view:window,
+                        clientX:r.left+px,
+                        clientY:r.top+py,
+                        button:button,
+                        buttons:down ? mask : 0
+                    }
+                ));
+                return true;
+            };
+            window.__toolSshWheel=function(deltaY){
+                var canvas=window.__toolSshCanvas();
+                if(!canvas) return false;
+                var r=canvas.getBoundingClientRect();
+                if(window.rfb
+                   && window.rfb._rfbConnectionState==='connected'
+                   && typeof window.rfb._sendMouse==='function'){
+                    var mask=deltaY>0 ? 16 : 8;
+                    var steps=Math.max(
+                        1,Math.min(6,Math.round(Math.abs(deltaY)/50))
+                    );
+                    for(var i=0;i<steps;i++){
+                        window.rfb._sendMouse(r.width/2,r.height/2,mask);
+                        window.rfb._sendMouse(r.width/2,r.height/2,0);
+                    }
+                    return true;
+                }
+                canvas.dispatchEvent(new WheelEvent('wheel',{
+                    bubbles:true,
+                    cancelable:true,
+                    view:window,
+                    clientX:r.left+r.width/2,
+                    clientY:r.top+r.height/2,
+                    deltaY:deltaY,
+                    deltaMode:0
+                }));
+                return true;
+            };
+            if(window.rfb){
+                window.rfb.scaleViewport=true;
+                window.rfb.clipViewport=false;
+                window.rfb.viewOnly=false;
+                window.rfb.showDotCursor=true;
+                window.rfb.qualityLevel=__QUALITY__;
+                window.rfb.compressionLevel=__COMPRESSION__;
+            }
             setSetting('noVNC_setting_resize','scale');
             setSetting('noVNC_setting_view_only','false');
             setSetting('noVNC_setting_show_dot','true');
             setSetting('noVNC_setting_quality',__QUALITY__);
             setSetting('noVNC_setting_compression',__COMPRESSION__);
             window.__toolSshKeepCursor=function(){
-                var targets=[
-                    document.documentElement,
-                    document.body,
-                    document.getElementById('noVNC_canvas'),
-                    document.getElementById('noVNC_screen'),
-                    document.getElementById('noVNC_container')
-                ];
+                var style=document.getElementById('toolSshCursorStyle');
+                if(!style){
+                    style=document.createElement('style');
+                    style.id='toolSshCursorStyle';
+                    style.textContent=
+                        'html,body,#noVNC_screen,#noVNC_container,'+
+                        '#noVNC_canvas,canvas{cursor:default!important;}';
+                    (document.head||document.documentElement).appendChild(style);
+                }
                 document.querySelectorAll('canvas').forEach(function(el){
-                    targets.push(el);
-                });
-                targets.forEach(function(el){
-                    if(el && (
-                        el.style.cursor!=='default'
-                        || el.style.getPropertyPriority('cursor')!=='important'
-                    )){
-                        el.style.setProperty('cursor','default','important');
-                    }
+                    el.style.setProperty('cursor','default','important');
                 });
             };
             window.__toolSshKeepCursor();
             if(!window.__toolSshCursorListener){
                 window.__toolSshCursorListener=true;
-                [
-                    'pointerenter','pointerdown','pointermove','pointerup',
-                    'mousedown','mousemove','mouseup'
-                ].forEach(function(type){
-                    document.addEventListener(
-                        type,
-                        function(){ window.__toolSshKeepCursor(); },
-                        true
-                    );
-                });
                 new MutationObserver(function(){
                     window.__toolSshKeepCursor();
                 }).observe(document.documentElement,{
-                    attributes:true,
-                    subtree:true,
-                    attributeFilter:['style','class']
+                    childList:true,
+                    subtree:true
                 });
             }
         } else if(attempts++<100) {
@@ -745,6 +837,11 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
             return
         js = f"""
 (function(){{
+    if(window.rfb){{
+        window.rfb.qualityLevel={quality};
+        window.rfb.compressionLevel={compression};
+        return;
+    }}
     function setSetting(id,value){{
         var el=document.getElementById(id);
         if(!el) return;
@@ -759,6 +856,9 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
 
     def set_stream_active(self, active: bool) -> None:
         if not self._webview:
+            self._stream_active = active
+            if active and self._last_pix and not self._last_pix.isNull():
+                self.lbl_screen.update()
             return
         if self._stream_active is active:
             return
@@ -770,9 +870,10 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
                 page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
                 page.setVisible(True)
                 self._webview.setVisible(True)
-                QTimer.singleShot(0, self._configure_rfb)
+                if self._webview_url or self._webview_loading:
+                    self._stack.setCurrentWidget(self._webview)
                 QTimer.singleShot(
-                    80,
+                    30,
                     lambda: page.runJavaScript(
                         "window.dispatchEvent(new Event('resize'));"
                     ),
@@ -785,7 +886,9 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
                     page.setLifecycleState(
                         QWebEnginePage.LifecycleState.Active
                     )
-                    page.setVisible(True)
+                    page.setVisible(False)
+                    self.lbl_screen.setText("Giữ kết nối\nTạm dừng render")
+                    self._stack.setCurrentWidget(self.lbl_screen)
                 else:
                     page.setVisible(False)
                     page.setLifecycleState(
@@ -799,31 +902,13 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
         """Send TrollVNC mouse buttons through noVNC's canvas handlers."""
         if not self._webview:
             return
-        buttons = {0: 1, 1: 4, 2: 2}.get(button, 0) if down else 0
-        event_type = "mousedown" if down else "mouseup"
-        js = f"""
-(function(){{
-    var canvas=document.getElementById('noVNC_canvas')
-        ||document.querySelector('#noVNC_screen canvas')
-        ||document.querySelector('#noVNC_container canvas')
-        ||document.querySelector('canvas');
-    if(!canvas) return false;
-    var r=canvas.getBoundingClientRect();
-    canvas.focus({{preventScroll:true}});
-    var event=new MouseEvent('{event_type}',{{
-        bubbles:true,
-        cancelable:true,
-        composed:true,
-        view:window,
-        clientX:r.left+r.width/2,
-        clientY:r.top+r.height/2,
-        button:{button},
-        buttons:{buttons}
-    }});
-    canvas.dispatchEvent(event);
-    return true;
-}})();
-"""
+        js = (
+            "(function(){"
+            f"if(window.__toolSshSendMouse)"
+            f"return window.__toolSshSendMouse({button},{str(down).lower()});"
+            "return false;"
+            "})()"
+        )
         self._webview.page().runJavaScript(js)
 
     def send_http_key(self, keysym: int, code: str = "", down: bool | None = None) -> None:
@@ -958,24 +1043,27 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
     def send_http_wheel(self, delta_y: int) -> None:
         if not self._webview:
             return
-        js = f"""
-(function(){{
-    var canvas=document.getElementById('noVNC_canvas')
-        ||document.querySelector('#noVNC_screen canvas')
-        ||document.querySelector('canvas');
-    if(!canvas) return;
-    var r=canvas.getBoundingClientRect();
-    canvas.dispatchEvent(new WheelEvent('wheel',{{
-        bubbles:true,
-        cancelable:true,
-        view:window,
-        clientX:r.left+r.width/2,
-        clientY:r.top+r.height/2,
-        deltaY:{delta_y},
-        deltaMode:0
-    }}));
-}})();
-"""
+        self._wheel_delta = max(
+            -720, min(720, self._wheel_delta + int(delta_y))
+        )
+        if not self._wheel_timer.isActive():
+            self._wheel_timer.start()
+
+    def _flush_http_wheel(self) -> None:
+        if not self._webview or not self._webview_url:
+            self._wheel_delta = 0
+            return
+        delta_y = self._wheel_delta
+        self._wheel_delta = 0
+        if not delta_y:
+            return
+        js = (
+            "(function(){"
+            "if(window.__toolSshWheel)"
+            f"return window.__toolSshWheel({int(delta_y)});"
+            "return false;"
+            "})()"
+        )
         self._webview.page().runJavaScript(js)
 
     def send_http_keep_awake(self) -> None:
@@ -1001,6 +1089,8 @@ else document.addEventListener('DOMContentLoaded',start,{once:true});
 
     def hide_webview(self) -> None:
         """Dừng WebView và quay về FrameLabel."""
+        self._wheel_timer.stop()
+        self._wheel_delta = 0
         if self._webview:
             self._rfb_poll_token += 1
             from PyQt6.QtCore import QUrl
@@ -1512,6 +1602,7 @@ class ViewPhoneTab(QWidget):
         self._devices:  list[Device]     = []
         self._clients:  dict[str, VNCClient] = {}
         self._cards:    list[ScreenCard] = []
+        self._card_by_key: dict[str, ScreenCard] = {}
         self._sync_mode = False
         self._selected_card: Optional[ScreenCard] = None
         self._checked_cards: set[ScreenCard] = set()
@@ -1521,12 +1612,8 @@ class ViewPhoneTab(QWidget):
         self._page_size     = 1
         self._current_page  = 0
         self._connect_queue: deque[Device] = deque()
-        self._connect_inflight: Optional[str] = None
-        self._connect_timeout = QTimer(self)
-        self._connect_timeout.setSingleShot(True)
-        self._connect_timeout.setTimerType(Qt.TimerType.PreciseTimer)
-        self._connect_timeout.setInterval(12000)
-        self._connect_timeout.timeout.connect(self._on_connect_timeout)
+        self._connect_inflight: set[str] = set()
+        self._connect_attempts: dict[str, int] = {}
         self._manual_connect_only = True
         self._layout_timer = QTimer(self)
         self._layout_timer.setSingleShot(True)
@@ -1534,6 +1621,23 @@ class ViewPhoneTab(QWidget):
         self._layout_timer.setInterval(35)
         self._layout_timer.timeout.connect(self._run_pending_layout)
         self._pending_fullscreen_layout = False
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(70)
+        self._zoom_timer.timeout.connect(self._apply_zoom)
+        self._viewport_refresh_timer = QTimer(self)
+        self._viewport_refresh_timer.setSingleShot(True)
+        self._viewport_refresh_timer.setInterval(90)
+        self._viewport_refresh_timer.timeout.connect(
+            self._refresh_http_viewport
+        )
+        self._farm_maintenance_timer = QTimer(self)
+        self._farm_maintenance_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._farm_maintenance_timer.setInterval(30000)
+        self._farm_maintenance_timer.timeout.connect(
+            self._maintain_view_performance
+        )
+        self._farm_maintenance_timer.start()
         self._keep_awake_cards: set[ScreenCard] = set()
         self._keep_awake_timer = QTimer(self)
         self._keep_awake_timer.setTimerType(Qt.TimerType.CoarseTimer)
@@ -1547,7 +1651,7 @@ class ViewPhoneTab(QWidget):
         self._paste_timer.timeout.connect(self._send_next_paste_key)
         self._phone_clipboard_timer = QTimer(self)
         self._phone_clipboard_timer.setTimerType(Qt.TimerType.CoarseTimer)
-        self._phone_clipboard_timer.setInterval(400)
+        self._phone_clipboard_timer.setInterval(1000)
         self._phone_clipboard_timer.timeout.connect(
             self._poll_fullscreen_phone_clipboard
         )
@@ -1588,10 +1692,30 @@ class ViewPhoneTab(QWidget):
 
         # ── Toolbar ────────────────────────────────────────────────
         tb = QHBoxLayout()
+        tb.setSpacing(4)
+
+        def _vsep():
+            separator = QFrame()
+            separator.setFrameShape(QFrame.Shape.VLine)
+            separator.setStyleSheet("color: #30363d;")
+            return separator
 
         self.btn_add = QPushButton("➕ Thêm máy")
         self.btn_add.setProperty("class", "secondary")
         self.btn_add.clicked.connect(self._on_add_device)
+
+        btn_edit = QPushButton("✏ Sửa")
+        btn_edit.setProperty("class", "secondary")
+        btn_edit.clicked.connect(self._on_edit_selected)
+
+        btn_delete = QPushButton("🗑 Xóa")
+        btn_delete.setStyleSheet(
+            "QPushButton { background:#dc2626; color:white; border:none;"
+            " border-radius:6px; padding:7px 16px; font-weight:bold; }"
+            "QPushButton:hover { background:#ef4444; }"
+            "QPushButton:pressed { background:#991b1b; }"
+        )
+        btn_delete.clicked.connect(self._on_delete_selected)
 
         self.btn_connect_all = QPushButton("🔗 Kết nối trang")
         self.btn_connect_all.clicked.connect(self._on_connect_all)
@@ -1599,6 +1723,37 @@ class ViewPhoneTab(QWidget):
         self.btn_disconnect_all = QPushButton("⛔ Ngắt tất cả")
         self.btn_disconnect_all.setProperty("class", "danger")
         self.btn_disconnect_all.clicked.connect(self._on_disconnect_all)
+
+        btn_connect_selected = QPushButton("🔌 Kết nối")
+        btn_connect_selected.setProperty("class", "secondary")
+        btn_connect_selected.setToolTip("Kết nối máy đang được chọn")
+        btn_connect_selected.clicked.connect(self._on_connect_selected)
+
+        btn_disconnect_selected = QPushButton("⛔ Ngắt kết nối")
+        btn_disconnect_selected.setProperty("class", "danger")
+        btn_disconnect_selected.setToolTip(
+            "Ngắt kết nối máy hoặc nhóm máy đang được chọn"
+        )
+        btn_disconnect_selected.clicked.connect(
+            self._on_disconnect_selected
+        )
+
+        btn_home = QPushButton("🏠 Home")
+        btn_power = QPushButton("⏻ Power")
+        btn_app = QPushButton("⧉ App Switch")
+        self.btn_keep_awake = QPushButton("☀ Giữ sáng: TẮT")
+        self.btn_keep_awake.setCheckable(True)
+        for button in (
+            btn_home,
+            btn_power,
+            btn_app,
+            self.btn_keep_awake,
+        ):
+            button.setProperty("class", "secondary")
+        btn_home.clicked.connect(self._send_home_control)
+        btn_power.clicked.connect(self._send_power_control)
+        btn_app.clicked.connect(self._send_app_switcher_control)
+        self.btn_keep_awake.toggled.connect(self._on_keep_awake_toggled)
 
         self.btn_sync = QPushButton("🔄 Sync: TẮT")
         self.btn_sync.setCheckable(True)
@@ -1618,8 +1773,16 @@ class ViewPhoneTab(QWidget):
         self.combo_quality.currentTextChanged.connect(self._on_quality_changed)
 
         tb.addWidget(self.btn_add)
+        tb.addWidget(btn_edit)
+        tb.addWidget(btn_delete)
+        tb.addWidget(_vsep())
         tb.addWidget(self.btn_connect_all)
         tb.addWidget(self.btn_disconnect_all)
+        tb.addWidget(_vsep())
+        tb.addWidget(btn_home)
+        tb.addWidget(btn_power)
+        tb.addWidget(btn_app)
+        tb.addWidget(self.btn_keep_awake)
         tb.addStretch(1)
         tb.addWidget(self.lbl_device_count)
         tb.addStretch(1)
@@ -1669,22 +1832,33 @@ class ViewPhoneTab(QWidget):
         self._page_bar_widget.hide()
 
         self._fullscreen_controls = QWidget(self._scroll_area.viewport())
+        self._fullscreen_controls.setObjectName("fullscreenControls")
+        self._fullscreen_controls.setFixedWidth(92)
+        self._fullscreen_controls.setStyleSheet(
+            "QWidget#fullscreenControls {"
+            " background:#181825; border:1px solid #313244;"
+            " border-radius:12px;"
+            "}"
+        )
         fullscreen_controls_layout = QVBoxLayout(self._fullscreen_controls)
-        fullscreen_controls_layout.setContentsMargins(0, 0, 0, 0)
-        fullscreen_controls_layout.setSpacing(6)
+        fullscreen_controls_layout.setContentsMargins(8, 8, 8, 8)
+        fullscreen_controls_layout.setSpacing(7)
 
         self.btn_fullscreen_home = QPushButton("🏠 Home")
         self.btn_fullscreen_power = QPushButton("⏻ Power")
         self.btn_fullscreen_paste = QPushButton("📋 Dán")
+        self.btn_fullscreen_capture = QPushButton("📸 Chụp")
         self.btn_close_fullscreen = QPushButton("✕ Đóng")
 
         for button in (
             self.btn_fullscreen_home,
             self.btn_fullscreen_power,
             self.btn_fullscreen_paste,
+            self.btn_fullscreen_capture,
             self.btn_close_fullscreen,
         ):
             button.setFixedHeight(36)
+            button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             button.setStyleSheet(
                 "QPushButton { background:#313244; color:#cdd6f4;"
                 " border:1px solid #45475a; border-radius:8px;"
@@ -1712,60 +1886,22 @@ class ViewPhoneTab(QWidget):
         self.btn_fullscreen_paste.clicked.connect(
             self._paste_clipboard_to_selected
         )
+        self.btn_fullscreen_capture.clicked.connect(
+            self._capture_fullscreen_to_clipboard
+        )
         self.btn_close_fullscreen.clicked.connect(self._exit_fullscreen)
 
         fullscreen_controls_layout.addWidget(self.btn_fullscreen_home)
         fullscreen_controls_layout.addWidget(self.btn_fullscreen_power)
         fullscreen_controls_layout.addWidget(self.btn_fullscreen_paste)
+        fullscreen_controls_layout.addWidget(self.btn_fullscreen_capture)
         fullscreen_controls_layout.addWidget(self.btn_close_fullscreen)
         self._fullscreen_controls.adjustSize()
         self._fullscreen_controls.hide()
 
-        # ── Controls bar ──────────────────────────────────────────
+        # ── Zoom bar ──────────────────────────────────────────────
         ctrl = QHBoxLayout()
         ctrl.setSpacing(4)
-
-        # Nhóm trái: kết nối + quản lý máy được chọn
-        btn_connect_selected = QPushButton("🔌 Kết nối")
-        btn_connect_selected.setToolTip("Kết nối máy đang được chọn")
-        btn_disconnect_selected = QPushButton("⛔ Ngắt kết nối")
-        btn_disconnect_selected.setToolTip(
-            "Ngắt kết nối máy hoặc nhóm máy đang được chọn"
-        )
-
-        btn_home        = QPushButton("🏠 Home")
-        btn_power       = QPushButton("⏻ Power")
-        btn_app         = QPushButton("⧉ App Switch")
-        btn_scroll_up   = QPushButton("🔼 Scroll ↑")
-        btn_scroll_down = QPushButton("🔽 Scroll ↓")
-        self.btn_keep_awake = QPushButton("☀ Giữ sáng: TẮT")
-        self.btn_keep_awake.setCheckable(True)
-        btn_edit        = QPushButton("✏ Sửa")
-        btn_delete      = QPushButton("🗑 Xóa")
-
-        for b in (btn_connect_selected, btn_home, btn_power, btn_app,
-                  btn_scroll_up, btn_scroll_down, self.btn_keep_awake, btn_edit):
-            b.setProperty("class", "secondary")
-        btn_disconnect_selected.setProperty("class", "danger")
-        btn_delete.setProperty("class", "danger")
-
-        btn_connect_selected.clicked.connect(self._on_connect_selected)
-        btn_disconnect_selected.clicked.connect(self._on_disconnect_selected)
-        btn_home.clicked.connect(self._send_home_control)
-        btn_power.clicked.connect(self._send_power_control)
-        btn_app.clicked.connect(self._send_app_switcher_control)
-        btn_scroll_up.clicked.connect(lambda: self._send_scroll_control(-120))
-        btn_scroll_down.clicked.connect(lambda: self._send_scroll_control(120))
-        self.btn_keep_awake.toggled.connect(self._on_keep_awake_toggled)
-        btn_edit.clicked.connect(self._on_edit_selected)
-        btn_delete.clicked.connect(self._on_delete_selected)
-
-        # Separator dọc
-        def _vsep():
-            f = QFrame()
-            f.setFrameShape(QFrame.Shape.VLine)
-            f.setStyleSheet("color: #30363d;")
-            return f
 
         # Zoom controls
         from PyQt6.QtWidgets import QSlider
@@ -1801,16 +1937,6 @@ class ViewPhoneTab(QWidget):
 
         ctrl.addWidget(btn_connect_selected)
         ctrl.addWidget(btn_disconnect_selected)
-        ctrl.addWidget(_vsep())
-        ctrl.addWidget(btn_home)
-        ctrl.addWidget(btn_power)
-        ctrl.addWidget(btn_app)
-        ctrl.addWidget(btn_scroll_up)
-        ctrl.addWidget(btn_scroll_down)
-        ctrl.addWidget(self.btn_keep_awake)
-        ctrl.addWidget(_vsep())
-        ctrl.addWidget(btn_edit)
-        ctrl.addWidget(btn_delete)
         ctrl.addStretch(1)
         ctrl.addWidget(QLabel("🔍"))
         ctrl.addWidget(btn_zoom_out)
@@ -1863,8 +1989,7 @@ class ViewPhoneTab(QWidget):
         queued_keys = {
             f"{dev.host}:{dev.port}" for dev in self._connect_queue
         }
-        if self._connect_inflight:
-            queued_keys.add(self._connect_inflight)
+        queued_keys.update(self._connect_inflight)
         for card, dev in zip(self._cards, self._devices):
             card.resize_card(card_w, card_h)
             card.set_device(dev)
@@ -1890,6 +2015,11 @@ class ViewPhoneTab(QWidget):
                 card.set_disconnected()
                 card.lbl_screen.setText("Chưa kết nối")
         self._sort_devices_and_cards()
+        self._card_by_key = {
+            f"{card.device.host}:{card.device.port}": card
+            for card in self._cards
+            if card.device
+        }
         self._checked_cards = {
             card for card in self._cards
             if card.device
@@ -1972,19 +2102,47 @@ class ViewPhoneTab(QWidget):
         start = self._current_page * self._page_size
         return self._devices[start:start + self._page_size]
 
+    def _active_stream_cards(self, page_cards: list[ScreenCard]) -> set[ScreenCard]:
+        prioritized: list[ScreenCard] = []
+        page_set = set(page_cards)
+
+        def add(card: ScreenCard | None) -> None:
+            if card and card in page_set and card not in prioritized:
+                prioritized.append(card)
+
+        add(self._fullscreen_card)
+        add(self._selected_card)
+        for card in page_cards:
+            if card in self._checked_cards:
+                add(card)
+
+        budget = _MAX_ACTIVE_PAGE_STREAMS
+        for card in page_cards:
+            if len(prioritized) >= budget:
+                break
+            add(card)
+        return set(prioritized[:budget])
+
     def _apply_page_state(self, connect_missing: bool = False) -> None:
-        active_cards = set(self._page_cards())
+        page_cards = self._page_cards()
+        visible_cards = set(page_cards)
+        active_cards = self._active_stream_cards(page_cards)
         for card in self._cards:
-            active = card in active_cards
-            if card.isHidden() == active:
-                card.setVisible(active)
-            card.set_stream_active(active)
+            visible = card in visible_cards
+            if card.isHidden() == visible:
+                card.setVisible(visible)
+            card.set_stream_active(card in active_cards)
 
         total_pages = self._page_count()
         self._page_bar_widget.setVisible(total_pages > 1)
+        visible_count = len(visible_cards)
+        render_note = ""
+        if visible_count > len(active_cards):
+            render_note = f"  •  render {len(active_cards)}"
         self.lbl_page.setText(
             f"Trang {self._current_page + 1} / {total_pages}"
-            f"  •  {len(active_cards)} máy"
+            f"  •  {visible_count} máy"
+            f"{render_note}"
         )
         self.btn_page_prev.setEnabled(self._current_page > 0)
         self.btn_page_next.setEnabled(self._current_page + 1 < total_pages)
@@ -2017,7 +2175,7 @@ class ViewPhoneTab(QWidget):
                 if card and (card._webview_loading or card._webview_url):
                     continue
                 key = f"{dev.host}:{dev.port}"
-                if key != self._connect_inflight and key not in queued_keys:
+                if key not in self._connect_inflight and key not in queued_keys:
                     self._connect_queue.append(dev)
                     queued_keys.add(key)
                     if card:
@@ -2045,7 +2203,7 @@ class ViewPhoneTab(QWidget):
         if self._fullscreen_card:
             self._layout_fullscreen_card()
             return
-        card_w, _ = self._card_size()
+        card_w, card_h = self._card_size()
         spacing    = self._grid.spacing()
         margins    = self._grid.contentsMargins()
         avail_w    = self._scroll_area.viewport().width() - margins.left() - margins.right()
@@ -2063,6 +2221,7 @@ class ViewPhoneTab(QWidget):
 
         # Thêm lại theo số cột mới
         for i, card in enumerate(page_cards):
+            card.resize_card(card_w, card_h)
             row = i // n_cols
             col = i % n_cols
             self._grid.addWidget(
@@ -2095,10 +2254,15 @@ class ViewPhoneTab(QWidget):
         self.lbl_zoom.setText(f"{val}%")
         if self._fullscreen_card:
             return
+        self._zoom_timer.start()
+
+    def _apply_zoom(self) -> None:
+        if self._fullscreen_card:
+            return
         card_w, card_h = self._card_size()
-        for card in self._cards:
+        for card in self._page_cards():
             card.resize_card(card_w, card_h)
-        QTimer.singleShot(0, self._repage_and_relayout)
+        self._repage_and_relayout()
 
     # ── Device management ─────────────────────────────────────────────
 
@@ -2136,7 +2300,7 @@ class ViewPhoneTab(QWidget):
         ) == QMessageBox.StandardButton.Yes:
             dev = card.device
             key = f"{dev.host}:{dev.port}"
-            was_inflight = self._connect_inflight == key
+            was_inflight = key in self._connect_inflight
             try:
                 if self._fullscreen_card is card:
                     self._exit_fullscreen()
@@ -2147,8 +2311,8 @@ class ViewPhoneTab(QWidget):
                     if f"{queued_dev.host}:{queued_dev.port}" != key
                 )
                 if was_inflight:
-                    self._connect_timeout.stop()
-                    self._connect_inflight = None
+                    self._connect_inflight.discard(key)
+                    self._connect_attempts.pop(key, None)
 
                 if dev.protocol == "http":
                     card.hide_webview()
@@ -2190,6 +2354,15 @@ class ViewPhoneTab(QWidget):
         for item in self._cards:
             item.set_selected(item in self._checked_cards)
         self._update_device_count()
+        if not self._fullscreen_card:
+            self._apply_page_state(connect_missing=False)
+
+    def _maintain_view_performance(self) -> None:
+        if self._fullscreen_card:
+            for card in self._cards:
+                card.set_stream_active(card is self._fullscreen_card)
+            return
+        self._apply_page_state(connect_missing=False)
 
     def _on_rubber_selection(self, rect: QRect, final: bool) -> None:
         if self._fullscreen_card:
@@ -2209,15 +2382,22 @@ class ViewPhoneTab(QWidget):
             self._exit_fullscreen()
             return
         self._fullscreen_card = card
+        preset = self._preset()
+        card.apply_http_quality(
+            min(preset["novnc_q"], _FULLSCREEN_HTTP_MAX_QUALITY),
+            preset["novnc_c"],
+        )
         for item in self._cards:
-            item.setVisible(item is card)
+            active = item is card
+            item.setVisible(active)
+            item.set_stream_active(active)
         self._fullscreen_controls.show()
         self._fullscreen_controls.raise_()
         self._layout_fullscreen_card()
         self._last_phone_clipboard = None
         self._phone_clipboard_timer.start()
-        QTimer.singleShot(0, card._configure_rfb)
-        QTimer.singleShot(100, self._refresh_http_viewport)
+        QTimer.singleShot(60, self._refresh_http_viewport)
+        QTimer.singleShot(240, self._refresh_http_viewport)
 
     def _layout_fullscreen_card(self) -> None:
         card = self._fullscreen_card
@@ -2225,24 +2405,26 @@ class ViewPhoneTab(QWidget):
             return
 
         viewport = self._scroll_area.viewport()
-        side_gap = 8
-        outer_margin = 12
+        side_gap = 10
+        outer_margin = 14
         self._fullscreen_controls.adjustSize()
         controls_w = self._fullscreen_controls.width()
 
         available_w = max(
-            320,
+            220,
             viewport.width() - controls_w - side_gap - (outer_margin * 2),
         )
-        available_h = max(480, viewport.height() - (outer_margin * 2))
-        phone_ratio = 0.50
-        if card._webview:
-            size = card._webview.page().contentsSize()
-            if size.height() > 0:
-                phone_ratio = max(0.35, min(0.80, size.width() / size.height()))
+        available_h = max(280, viewport.height() - (outer_margin * 2))
+        phone_ratio = card._framebuffer_ratio or 0.50
 
-        card_h = min(820, available_h)
-        card_w = min(560, available_w, max(320, int((card_h - 26) * phone_ratio) + 2))
+        screen_h = min(
+            _FULLSCREEN_MAX_SCREEN_H,
+            max(1, available_h - 26),
+            max(1, available_w - 2) / phone_ratio,
+        )
+        screen_w = screen_h * phone_ratio
+        card_w = max(1, round(screen_w) + 2)
+        card_h = max(27, round(screen_h) + 26)
         card.resize_card(card_w, card_h)
 
         self._grid.setContentsMargins(
@@ -2260,23 +2442,28 @@ class ViewPhoneTab(QWidget):
         self._grid.activate()
 
         QTimer.singleShot(0, self._position_fullscreen_controls)
-        QTimer.singleShot(0, self._refresh_http_viewport)
+        self._viewport_refresh_timer.start()
 
     def _position_fullscreen_controls(self) -> None:
         card = self._fullscreen_card
         if not card:
             return
         viewport = self._scroll_area.viewport()
-        side_gap = 8
-        outer_margin = 12
+        side_gap = 10
+        outer_margin = 14
         self._fullscreen_controls.adjustSize()
 
         card_top_left = card.mapTo(viewport, QPoint(0, 0))
         controls_x = card_top_left.x() + card.width() + side_gap
         max_x = viewport.width() - self._fullscreen_controls.width() - outer_margin
+        controls_y = (
+            card_top_left.y()
+            + (card.height() - self._fullscreen_controls.height()) // 2
+        )
+        max_y = viewport.height() - self._fullscreen_controls.height() - outer_margin
         self._fullscreen_controls.move(
             max(outer_margin, min(controls_x, max_x)),
-            max(outer_margin, card_top_left.y()),
+            max(outer_margin, min(controls_y, max_y)),
         )
         self._fullscreen_controls.raise_()
 
@@ -2284,20 +2471,118 @@ class ViewPhoneTab(QWidget):
         card = self._fullscreen_card
         if not card or not card._webview:
             return
-        card._webview.page().runJavaScript(
+        script = (
             "(function(){"
             "var resize=document.getElementById('noVNC_setting_resize');"
-            "if(resize){resize.value='scale';"
+            "if(resize&&resize.value!=='scale'){resize.value='scale';"
             "resize.dispatchEvent(new Event('change',{bubbles:true}));}"
             "window.dispatchEvent(new Event('resize'));"
+            "var canvas=document.getElementById('noVNC_canvas')||"
+            "document.querySelector('#noVNC_screen canvas')||"
+            "document.querySelector('canvas');"
+            "if(!canvas||!canvas.width||!canvas.height)return null;"
+            "return [canvas.width,canvas.height];"
             "})()"
         )
+
+        def _updated(size) -> None:
+            if card is not self._fullscreen_card:
+                return
+            if (
+                not isinstance(size, list)
+                or len(size) != 2
+                or not size[0]
+                or not size[1]
+            ):
+                return
+            ratio = float(size[0]) / float(size[1])
+            if ratio <= 0 or ratio > 4:
+                return
+            if (
+                card._framebuffer_ratio is None
+                or abs(card._framebuffer_ratio - ratio) > 0.002
+            ):
+                card._framebuffer_ratio = ratio
+                self._layout_fullscreen_card()
+
+        card._webview.page().runJavaScript(script, _updated)
 
     def _send_http_button(self, button: int, down: bool) -> None:
         card = self._fullscreen_card
         if not card:
             return
         card.send_http_mouse_button(button, down)
+
+    def _capture_fullscreen_to_clipboard(self) -> None:
+        card = self._fullscreen_card
+        if not card or not card._webview or not card._webview_url:
+            self._log("Chụp màn hình", "Chỉ chụp khi máy đang mở fullscreen")
+            return
+
+        self.btn_fullscreen_capture.setEnabled(False)
+        self.btn_fullscreen_capture.setText("Đang chụp...")
+        script = """
+(function(){
+    var canvas=document.getElementById('noVNC_canvas')
+        ||document.querySelector('#noVNC_screen canvas')
+        ||document.querySelector('#noVNC_container canvas')
+        ||document.querySelector('canvas');
+    if(!canvas || !canvas.width || !canvas.height) return null;
+    try {
+        return canvas.toDataURL('image/png');
+    } catch(error) {
+        return null;
+    }
+})();
+"""
+
+        def _restore_button() -> None:
+            self.btn_fullscreen_capture.setEnabled(True)
+            self.btn_fullscreen_capture.setText("📸 Chụp")
+
+        def _copy_webview_fallback() -> None:
+            if card is not self._fullscreen_card or not card._webview:
+                _restore_button()
+                return
+            pixmap = card._webview.grab()
+            if pixmap.isNull():
+                self._log("Chụp màn hình", "Không lấy được hình ảnh")
+            else:
+                from PyQt6.QtWidgets import QApplication
+                QApplication.clipboard().setPixmap(pixmap)
+                self._log(
+                    "Chụp màn hình",
+                    f"Đã lưu ảnh {pixmap.width()}x{pixmap.height()} "
+                    "vào clipboard PC",
+                )
+            _restore_button()
+
+        def _received(data_url) -> None:
+            if card is not self._fullscreen_card:
+                _restore_button()
+                return
+            if not isinstance(data_url, str) or "," not in data_url:
+                _copy_webview_fallback()
+                return
+            try:
+                image_data = base64.b64decode(
+                    data_url.split(",", 1)[1], validate=True
+                )
+                pixmap = QPixmap()
+                if not pixmap.loadFromData(image_data, "PNG"):
+                    raise ValueError("Dữ liệu PNG không hợp lệ")
+                from PyQt6.QtWidgets import QApplication
+                QApplication.clipboard().setPixmap(pixmap)
+                self._log(
+                    "Chụp màn hình",
+                    f"Đã lưu ảnh {pixmap.width()}x{pixmap.height()} "
+                    "vào clipboard PC",
+                )
+                _restore_button()
+            except Exception:
+                _copy_webview_fallback()
+
+        card._webview.page().runJavaScript(script, _received)
 
     def _poll_fullscreen_phone_clipboard(self) -> None:
         card = self._fullscreen_card
@@ -2349,15 +2634,20 @@ class ViewPhoneTab(QWidget):
         self._phone_clipboard_timer.stop()
         self._last_phone_clipboard = None
         self._fullscreen_card = None
+        self._viewport_refresh_timer.stop()
         self._fullscreen_controls.hide()
         self._grid.setContentsMargins(8, 8, 8, 8)
+        preset = self._preset()
+        card.apply_http_quality(
+            min(preset["novnc_q"], _GRID_HTTP_MAX_QUALITY),
+            preset["novnc_c"],
+        )
         card_w, card_h = self._card_size()
-        for item in self._cards:
+        for item in self._page_cards():
             item.resize_card(card_w, card_h)
         self._apply_page_state(connect_missing=False)
         self._relayout_grid()
-        QTimer.singleShot(0, card._configure_rfb)
-        QTimer.singleShot(100, lambda: self._refresh_card_viewport(card))
+        QTimer.singleShot(40, lambda: self._refresh_card_viewport(card))
 
     @staticmethod
     def _refresh_card_viewport(card: ScreenCard) -> None:
@@ -2382,7 +2672,7 @@ class ViewPhoneTab(QWidget):
                     continue
                 key = f"{dev.host}:{dev.port}"
                 if (
-                    key != self._connect_inflight
+                    key not in self._connect_inflight
                     and key not in queued_keys
                     and not card._webview_loading
                     and not card._webview_url
@@ -2415,40 +2705,77 @@ class ViewPhoneTab(QWidget):
         self._queue_page_connections()
 
     def _connect_next_queued(self) -> None:
-        if self._connect_inflight:
-            inflight_card = next(
-                (
-                    card for card in self._cards
-                    if card.device
-                    and f"{card.device.host}:{card.device.port}"
-                    == self._connect_inflight
-                ),
-                None,
+        while (
+            self._connect_queue
+            and len(self._connect_inflight) < _HTTP_CONNECT_PARALLEL
+        ):
+            dev = self._connect_queue.popleft()
+            key = f"{dev.host}:{dev.port}"
+            if key in self._connect_inflight:
+                continue
+            card = self._find_card(dev)
+            if not card or card._webview_url or card._webview_loading:
+                self._connect_attempts.pop(key, None)
+                continue
+            self._connect_inflight.add(key)
+            attempt = self._connect_attempts.get(key, 0)
+            QTimer.singleShot(
+                _HTTP_CONNECT_TIMEOUT_MS,
+                lambda current_key=key, current_attempt=attempt:
+                    self._on_connect_timeout(current_key, current_attempt),
             )
-            if inflight_card and inflight_card._webview_loading:
-                return
-            self._connect_timeout.stop()
-            self._connect_inflight = None
-        if not self._connect_queue:
-            return
-        dev = self._connect_queue.popleft()
-        self._connect_inflight = f"{dev.host}:{dev.port}"
-        self._connect_timeout.start()
-        self._connect_device(dev)
+            self._connect_device(dev)
 
     def _on_web_session_finished(self, card: ScreenCard, ok: bool) -> None:
         if not card.device:
             return
         key = f"{card.device.host}:{card.device.port}"
-        if key != self._connect_inflight:
+        if key not in self._connect_inflight:
             return
-        self._connect_timeout.stop()
-        self._connect_inflight = None
-        QTimer.singleShot(150, self._connect_next_queued)
+        self._connect_inflight.discard(key)
+        if ok:
+            self._connect_attempts.pop(key, None)
+        else:
+            self._retry_or_fail_http_connect(card, key)
+        QTimer.singleShot(20, self._connect_next_queued)
 
-    def _on_connect_timeout(self) -> None:
-        key = self._connect_inflight
-        self._connect_inflight = None
+    def _retry_or_fail_http_connect(self, card: ScreenCard, key: str) -> None:
+        dev = card.device
+        if not dev:
+            return
+        attempt = self._connect_attempts.get(key, 0)
+        if attempt < _HTTP_CONNECT_RETRIES:
+            self._connect_attempts[key] = attempt + 1
+            card._rfb_poll_token += 1
+            card._webview_loading = False
+            card._webview_url = ""
+            card._stack.setCurrentWidget(card.lbl_screen)
+            card.set_connecting()
+            self._connect_queue.append(dev)
+            return
+        self._connect_attempts.pop(key, None)
+
+    def _on_connect_timeout(self, key: str, attempt: int) -> None:
+        if key not in self._connect_inflight:
+            return
+        if self._connect_attempts.get(key, 0) != attempt:
+            return
+        self._connect_inflight.discard(key)
+        for card in self._cards:
+            if (
+                card.device
+                and f"{card.device.host}:{card.device.port}" == key
+                and card._webview_loading
+            ):
+                self._retry_or_fail_http_connect(card, key)
+                if key not in self._connect_attempts:
+                    card._rfb_poll_token += 1
+                    card._webview_loading = False
+                    card._webview_url = ""
+                    card.set_error("Kết nối timeout")
+                break
+        QTimer.singleShot(0, self._connect_next_queued)
+        return
         if key:
             for card in self._cards:
                 if (
@@ -2467,8 +2794,8 @@ class ViewPhoneTab(QWidget):
         self._paste_timer.stop()
         self._paste_queue.clear()
         self._paste_clients = []
-        self._connect_timeout.stop()
-        self._connect_inflight = None
+        self._connect_inflight.clear()
+        self._connect_attempts.clear()
         self._connect_queue.clear()
         self._exit_fullscreen()
         for key in list(self._clients.keys()):
@@ -2488,17 +2815,26 @@ class ViewPhoneTab(QWidget):
         p = self._preset()
         if dev.protocol == "http":
             # noVNC / Browser: nhúng QWebEngineView, không cần client TCP
+            initial_quality = min(
+                p["novnc_q"], _GRID_HTTP_MAX_QUALITY
+            )
             noVNC_url = (
                 f"http://{dev.host}:{dev.port}/novnc/vnc.html"
                 f"?autoconnect=true&host={dev.host}&port={dev.vnc_port}&encrypt=0"
-                f"&resize=scale&quality={p['novnc_q']}&compression={p['novnc_c']}"
+                f"&resize=scale&quality={initial_quality}"
+                f"&compression={p['novnc_c']}"
             )
             self._log(tag, f"[HTTP] Mở noVNC: {noVNC_url}")
             card = self._find_card(dev)
             if card:
                 if card._webview_loading or card._webview_url == noVNC_url:
                     return
-                card.apply_http_quality(p["novnc_q"], p["novnc_c"])
+                quality = (
+                    min(p["novnc_q"], _FULLSCREEN_HTTP_MAX_QUALITY)
+                    if card is self._fullscreen_card
+                    else min(p["novnc_q"], _GRID_HTTP_MAX_QUALITY)
+                )
+                card.apply_http_quality(quality, p["novnc_c"])
                 card.set_connecting()
                 card.show_webview(noVNC_url)
             return   # không cần client thread
@@ -2553,7 +2889,10 @@ class ViewPhoneTab(QWidget):
     def _on_frame(self, dev: Device, pix: QPixmap) -> None:
         card = self._find_card(dev)
         if card:
-            card.update_frame(pix)
+            if card.isVisible() and card._stream_active:
+                card.update_frame(pix)
+            else:
+                card._last_pix = pix
 
     def _set_card_state(self, dev: Device, state: str) -> None:
         card = self._find_card(dev)
@@ -2562,10 +2901,7 @@ class ViewPhoneTab(QWidget):
                 card.set_connecting()
 
     def _find_card(self, dev: Device) -> Optional[ScreenCard]:
-        for card in self._cards:
-            if card.device and card.device.host == dev.host and card.device.port == dev.port:
-                return card
-        return None
+        return self._card_by_key.get(f"{dev.host}:{dev.port}")
 
     # ── Sync & Controls ───────────────────────────────────────────────
 
@@ -2574,7 +2910,12 @@ class ViewPhoneTab(QWidget):
         p = _QUALITY_PRESETS[name]
         for card in self._cards:
             if card.device and card.device.protocol == "http":
-                card.apply_http_quality(p["novnc_q"], p["novnc_c"])
+                quality = (
+                    min(p["novnc_q"], _FULLSCREEN_HTTP_MAX_QUALITY)
+                    if card is self._fullscreen_card
+                    else min(p["novnc_q"], _GRID_HTTP_MAX_QUALITY)
+                )
+                card.apply_http_quality(quality, p["novnc_c"])
         self._log("Quality", f"Chuyển sang [{name}] — FPS VNC:{p['fps_vnc']} noVNC q:{p['novnc_q']}/c:{p['novnc_c']}")
 
     def _preset(self) -> dict:
