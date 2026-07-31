@@ -6,6 +6,7 @@ Hỗ trợ file .ate (mã hóa) lẫn .lua.
 from __future__ import annotations
 
 import os
+import re
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import Qt
@@ -41,6 +42,16 @@ COLOR_UNCHECKED = QColor("#6c7086")   # xám
 COLOR_OK        = QColor("#a6e3a1")
 COLOR_ERR       = QColor("#f38ba8")
 COLOR_WAIT      = QColor("#fab387")
+
+
+def _natural_device_sort_key(device: dict) -> tuple:
+    label = str(device.get("name") or device.get("ip") or "")
+    natural = [
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", label)
+        if part
+    ]
+    return (natural, str(device.get("ip", "")).casefold())
 
 
 class AutoTouchTab(QWidget):
@@ -274,12 +285,17 @@ class AutoTouchTab(QWidget):
     # ──────────────────────────────────────────────────────────────────
 
     def refresh_devices(self) -> None:
+        checked_ids = {
+            self._dev_rows[row]
+            for row in range(self.device_table.rowCount())
+            if self._is_row_checked(row) and row in self._dev_rows
+        }
         self.device_table.setRowCount(0)
         self.status_table.setRowCount(0)
         self._progress_rows.clear()
         self._dev_rows.clear()
 
-        devices = self.dm.get_all_devices()
+        devices = sorted(self.dm.get_all_devices(), key=_natural_device_sort_key)
         self.device_table.setRowCount(len(devices))
 
         for row, dev in enumerate(devices):
@@ -300,7 +316,8 @@ class AutoTouchTab(QWidget):
             self.device_table.setRowHeight(row, 32)
 
             # Mặc định: chọn tất
-            self._set_row_checked(row, True)
+            was_checked = (dev["id"] in checked_ids) if checked_ids else True
+            self._set_row_checked(row, was_checked)
 
     def _set_row_checked(self, row: int, checked: bool) -> None:
         """Đánh dấu / bỏ đánh dấu 1 dòng — highlight toàn dòng."""

@@ -4,6 +4,7 @@ Thêm / Sửa / Xóa / Import / Kiểm tra online
 """
 from __future__ import annotations
 
+import re
 from typing import List, Optional
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
@@ -38,6 +39,32 @@ from core.lan_scan_worker import AutoTouchWorker
 
 # Thư mục Scripts của AutoTouch (dùng chung với autotouch_tab)
 AT_SCRIPTS_DIR = "/var/mobile/Library/AutoTouch/Scripts"
+
+
+def _natural_sort_key(value: str) -> list[object]:
+    """Sort human names as 1, 2, 10 and then A-Z."""
+    return [
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", value or "")
+        if part
+    ]
+
+
+def _ip_sort_key(value: str) -> tuple:
+    """Sort IPv4 addresses by octet, with a text fallback for other values."""
+    parts = str(value or "").split(".")
+    if len(parts) == 4 and all(part.isdigit() for part in parts):
+        return (0, tuple(int(part) for part in parts))
+    return (1, _natural_sort_key(value))
+
+
+def _online_sort_rank(value: Optional[bool]) -> int:
+    """Online first, then offline, then unknown when sorting ascending."""
+    if value is True:
+        return 0
+    if value is False:
+        return 1
+    return 2
 
 
 # ===================================================================
@@ -220,7 +247,7 @@ class DeviceTab(QWidget):
         self._cmd_worker:    Optional[CommandWorker]       = None
         self._at_worker:     Optional[AutoTouchWorker]     = None
         self._fetch_worker:  Optional[FetchScriptsWorker]  = None
-        self._sort_col: int = -1
+        self._sort_col: int = self.COL_NAME
         self._sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
 
         self._build_ui()
@@ -425,11 +452,17 @@ class DeviceTab(QWidget):
 
     def refresh_table(self) -> None:
         """Vẽ lại toàn bộ bảng từ device_manager."""
+        selected_ids = self._selected_device_ids()
+        action_statuses = self._action_status_items_by_device()
         devices = self.dm.get_all_devices()
 
-        if self._sort_col == self.COL_NAME:
+        if self._sort_col >= 0:
             reverse = (self._sort_order == Qt.SortOrder.DescendingOrder)
-            devices = sorted(devices, key=lambda d: d.get("name", "").lower(), reverse=reverse)
+            devices = sorted(
+                devices,
+                key=lambda d: self._device_sort_key(d, action_statuses),
+                reverse=reverse,
+            )
 
         header = self.table.horizontalHeader()
         header.setSortIndicatorShown(self._sort_col >= 0)
@@ -458,7 +491,10 @@ class DeviceTab(QWidget):
             self._set_online_cell(row, online)
 
             # Trạng thái máy: giữ lại nếu đã có, không xóa khi refresh
-            if not self.table.item(row, self.COL_STATUS):
+            status_item = action_statuses.get(dev.get("id"))
+            if status_item:
+                self.table.setItem(row, self.COL_STATUS, status_item)
+            else:
                 placeholder = QTableWidgetItem("—")
                 placeholder.setForeground(QColor("#45475a"))
                 placeholder.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -467,22 +503,80 @@ class DeviceTab(QWidget):
             self.table.setItem(row, self.COL_NOTES, QTableWidgetItem(dev.get("notes", "")))
 
         # Re-áp dụng filter tìm kiếm sau khi vẽ lại bảng
+        self._restore_selected_devices(selected_ids)
         self._on_search_changed(self.search_edit.text())
 
     def _on_header_clicked(self, col: int) -> None:
         """Toggle sắp xếp tăng/giảm khi click vào cột Tên máy."""
-        if col != self.COL_NAME:
-            return
-        if self._sort_col == self.COL_NAME:
+        if self._sort_col == col:
             self._sort_order = (
                 Qt.SortOrder.DescendingOrder
                 if self._sort_order == Qt.SortOrder.AscendingOrder
                 else Qt.SortOrder.AscendingOrder
             )
         else:
-            self._sort_col = self.COL_NAME
+            self._sort_col = col
             self._sort_order = Qt.SortOrder.AscendingOrder
         self.refresh_table()
+
+    def _device_sort_key(
+        self,
+        dev: dict,
+        action_statuses: dict[str, QTableWidgetItem],
+    ) -> tuple:
+        name_key = _natural_sort_key(dev.get("name", "") or dev.get("ip", ""))
+        ip_key = _ip_sort_key(dev.get("ip", ""))
+        if self._sort_col == self.COL_NAME:
+            primary = name_key
+        elif self._sort_col == self.COL_IP:
+            primary = ip_key
+        elif self._sort_col == self.COL_PORT:
+            primary = int(dev.get("port", 0) or 0)
+        elif self._sort_col == self.COL_USER:
+            primary = _natural_sort_key(dev.get("username", ""))
+        elif self._sort_col == self.COL_JB:
+            primary = _natural_sort_key(dev.get("jailbreak_type", ""))
+        elif self._sort_col == self.COL_ONLINE:
+            primary = _online_sort_rank(dev.get("online"))
+        elif self._sort_col == self.COL_STATUS:
+            item = action_statuses.get(dev.get("id"))
+            primary = _natural_sort_key(item.text() if item else "")
+        elif self._sort_col == self.COL_NOTES:
+            primary = _natural_sort_key(dev.get("notes", ""))
+        else:
+            primary = name_key
+        return (primary, name_key, ip_key)
+
+    def _selected_device_ids(self) -> set[str]:
+        result = set()
+        for idx in self.table.selectedIndexes():
+            item = self.table.item(idx.row(), self.COL_NAME)
+            if item:
+                dev_id = item.data(Qt.ItemDataRole.UserRole)
+                if dev_id:
+                    result.add(dev_id)
+        return result
+
+    def _restore_selected_devices(self, device_ids: set[str]) -> None:
+        if not device_ids:
+            return
+        self.table.clearSelection()
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, self.COL_NAME)
+            if item and item.data(Qt.ItemDataRole.UserRole) in device_ids:
+                self.table.selectRow(row)
+
+    def _action_status_items_by_device(self) -> dict[str, QTableWidgetItem]:
+        result = {}
+        for row in range(self.table.rowCount()):
+            name_item = self.table.item(row, self.COL_NAME)
+            status_item = self.table.item(row, self.COL_STATUS)
+            if not name_item or not status_item:
+                continue
+            dev_id = name_item.data(Qt.ItemDataRole.UserRole)
+            if dev_id:
+                result[dev_id] = status_item.clone()
+        return result
 
     def _on_search_changed(self, text: str) -> None:
         """Ẩn/hiện dòng theo từ khóa tìm kiếm (tên máy hoặc IP)."""
@@ -656,6 +750,8 @@ class DeviceTab(QWidget):
             if item and item.data(Qt.ItemDataRole.UserRole) == device_id:
                 self._set_online_cell(row, online)
                 break
+        if self._sort_col == self.COL_ONLINE:
+            self.refresh_table()
 
     def _on_check_done(self, success: bool, msg: str) -> None:
         self._set_buttons_enabled(True)

@@ -4,6 +4,7 @@ Click vào bất kỳ đâu trên dòng để toggle chọn / bỏ chọn.
 """
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -32,6 +33,16 @@ _FG_NAME_ON   = QColor("#a6e3a1")
 _FG_NAME_OFF  = QColor("#6c7086")
 _FG_IP_ON     = QColor("#89b4fa")
 _FG_IP_OFF    = QColor("#45475a")
+
+
+def _natural_device_sort_key(device: dict) -> tuple:
+    label = str(device.get("name") or device.get("ip") or "")
+    natural = [
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", label)
+        if part
+    ]
+    return (natural, str(device.get("ip", "")).casefold())
 
 
 class DevicePicker(QWidget):
@@ -153,7 +164,7 @@ class DevicePicker(QWidget):
         self.table.setRowCount(0)
         self._dev_rows.clear()
 
-        sorted_devices = sorted(self.dm.get_all_devices(), key=lambda d: d.get("name", "").lower())
+        sorted_devices = sorted(self.dm.get_all_devices(), key=_natural_device_sort_key)
         for row, dev in enumerate(sorted_devices):
             self._dev_rows[row] = dev["id"]
             self.table.insertRow(row)

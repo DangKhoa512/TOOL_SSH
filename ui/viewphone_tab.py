@@ -3194,15 +3194,18 @@ class ViewPhoneTab(QWidget):
     def refresh_devices(self) -> None:
         pass
 
-    def add_lan_http_device(self, host: str, port: int = 8000) -> bool:
+    def add_lan_http_device(
+        self, host: str, port: int = 8000, name: str = ""
+    ) -> bool:
         """Add a discovered noVNC host without duplicating an existing IP."""
         host = host.strip()
         if not host or any(device.host == host for device in self._devices):
             return False
+        name = name.strip() or f"iPhone ({host})"
 
         self._devices.append(
             Device(
-                name=f"iPhone ({host})",
+                name=name,
                 host=host,
                 port=port,
                 protocol="http",

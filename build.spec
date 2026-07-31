@@ -6,7 +6,7 @@ Output folder : dist\iPhone_SSH_Manager\
 Run           : dist\iPhone_SSH_Manager\iPhone_SSH_Manager.exe
 """
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
 block_cipher = None
 
@@ -38,6 +38,18 @@ if _os.path.exists('update_config.json'):
     datas += [('update_config.json', '.')]
 datas += pyqt6_datas
 datas += weng_datas
+
+for package in (
+    'paramiko',
+    'cryptography',
+    'bcrypt',
+    'cffi',
+    'PyNaCl',
+):
+    try:
+        datas += copy_metadata(package)
+    except Exception as e:
+        print(f"[WARN] copy_metadata('{package}') failed: {e}")
 
 # ------------------------------------------------------------------ #
 #  Binaries (Qt DLLs, OpenSSL, ...)                                  #

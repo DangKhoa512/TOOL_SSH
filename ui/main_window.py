@@ -458,8 +458,16 @@ class MainWindow(QMainWindow):
         self.lan_scan_tab.devices_changed.connect(self.device_tab.refresh_table)
         self.lan_scan_tab.devices_changed.connect(self._update_status)
         self.lan_scan_tab.viewphone_found.connect(
-            self.viewphone_tab.add_lan_http_device
+            self._add_viewphone_from_lan
         )
+
+    def _add_viewphone_from_lan(self, ip: str, port: int) -> None:
+        name = ""
+        for device in self.device_manager.get_all_devices():
+            if str(device.get("ip", "")).strip() == ip:
+                name = str(device.get("name", "")).strip()
+                break
+        self.viewphone_tab.add_lan_http_device(ip, port, name)
 
     def _on_tab_changed(self, index: int) -> None:
         """Refresh device list khi user chuyển tab."""
